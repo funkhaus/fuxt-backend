@@ -230,26 +230,90 @@ class CookieManagerSettings {
 	}
 
 	/**
-	 * Get domain wildcard list.
+	 * Get the parent domain wildcards of a host, e.g. api.example.com gives .api.example.com and .example.com.
+	 *
+	 * @param string $host Host name.
 	 *
 	 * @return array
 	 */
-	private static function get_domain_wildcards() {
-		$domain_name  = wp_parse_url( site_url(), PHP_URL_HOST );
-		$domain_parts = explode( '.', $domain_name );
+	private static function get_host_wildcards( $host ) {
+		$host = strtolower( (string) $host );
+
+		if ( '' === $host || filter_var( $host, FILTER_VALIDATE_IP ) ) {
+			return array();
+		}
+
+		/**
+		 * Domains shared between unrelated sites (host temporary domains).
+		 * Browsers reject cookies set on these, which breaks login.
+		 *
+		 * @param array $shared_suffixes Domain list, without leading dot.
+		 */
+		$shared_suffixes = apply_filters(
+			'fuxt_cookie_shared_suffixes',
+			array( 'kinsta.cloud', 'flywheelsites.com', 'flywheelstaging.com' )
+		);
+
+		$domain_parts = explode( '.', $host );
 		$count        = count( $domain_parts );
 		$wildcard_arr = array();
 		if ( $count >= 2 ) {
 			$wildcard_str = '.' . $domain_parts[ $count - 1 ];
 			for ( $i = $count - 2; $i >= 0; $i -- ) {
 				$wildcard_str = '.' . $domain_parts[ $i ] . $wildcard_str;
-				array_unshift( $wildcard_arr, $wildcard_str );
+				if ( ! in_array( ltrim( $wildcard_str, '.' ), $shared_suffixes, true ) ) {
+					array_unshift( $wildcard_arr, $wildcard_str );
+				}
 			}
 		}
+
+		return $wildcard_arr;
+	}
+
+	/**
+	 * Get the host of the current request, without port.
+	 *
+	 * @return string Empty when there is no request host (e.g. WP-CLI).
+	 */
+	private static function get_request_host() {
+		if ( empty( $_SERVER['HTTP_HOST'] ) ) {
+			return '';
+		}
+
+		$host = strtolower( sanitize_text_field( wp_unslash( $_SERVER['HTTP_HOST'] ) ) );
+
+		return (string) preg_replace( '/:\d+$/', '', $host );
+	}
+
+	/**
+	 * Get domain wildcard list for the settings field.
+	 *
+	 * @return array
+	 */
+	private static function get_domain_wildcards() {
+		$wildcard_arr = self::get_host_wildcards( wp_parse_url( site_url(), PHP_URL_HOST ) );
 
 		array_unshift( $wildcard_arr, COOKIE_DOMAIN );
 
 		return $wildcard_arr;
+	}
+
+	/**
+	 * Get every domain an auth cookie could have been set on for this site.
+	 * Empty string is a host-only cookie, which is what WordPress core sets when COOKIE_DOMAIN is not defined.
+	 *
+	 * @return array
+	 */
+	public static function get_candidate_domains() {
+		return array_values(
+			array_unique(
+				array_merge(
+					array( '', (string) COOKIE_DOMAIN ),
+					self::get_host_wildcards( wp_parse_url( site_url(), PHP_URL_HOST ) ),
+					self::get_host_wildcards( self::get_request_host() )
+				)
+			)
+		);
 	}
 
 	/**
@@ -268,10 +332,16 @@ class CookieManagerSettings {
 	 * @return string Domain string value.
 	 */
 	public static function get_domain() {
-		$domain     = get_option( self::SETTING_DOMAIN, COOKIE_DOMAIN );
-		$whildcards = self::get_domain_wildcards();
-		if ( empty( $domain ) || 'Strict' === self::get_samesite() || ! in_array( $domain, $whildcards ) ) {
-			$domain = COOKIE_DOMAIN;
+		$domain = get_option( self::SETTING_DOMAIN, COOKIE_DOMAIN );
+
+		if ( empty( $domain ) || 'Strict' === self::get_samesite() || ! in_array( $domain, self::get_domain_wildcards(), true ) ) {
+			return COOKIE_DOMAIN;
+		}
+
+		// A cookie for a domain the current host is not part of is rejected by the browser (e.g. temporary or staging domains).
+		$request_host = self::get_request_host();
+		if ( '' !== $request_host && ! in_array( $domain, self::get_host_wildcards( $request_host ), true ) ) {
+			return COOKIE_DOMAIN;
 		}
 
 		return $domain;

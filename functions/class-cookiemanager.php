@@ -92,8 +92,12 @@ class CookieManager {
 	 */
 	public function set_auth_cookie( $auth_cookie, $expire, $expiration, $user_id, $scheme, $token ) {
 
-		$same_site     = CookieManagerSettings::get_samesite();
+		$same_site     = $this->get_samesite( $this->secure );
 		$cookie_domain = CookieManagerSettings::get_domain();
+
+		// Remove copies on other domains (e.g. host-only cookies set by core while another theme was active).
+		// Browsers send the oldest copy first and PHP keeps the first, so a stale copy would shadow this login.
+		$this->expire_auth_cookies( $this->get_other_domains( $cookie_domain ) );
 
 		$auth_cookie_name = $this->secure ? SECURE_AUTH_COOKIE : AUTH_COOKIE;
 
@@ -144,7 +148,7 @@ class CookieManager {
 	 */
 	public function set_logged_in_cookie( $logged_in_cookie, $expire, $expiration, $user_id, $scheme, $token ) {
 
-		$same_site     = CookieManagerSettings::get_samesite();
+		$same_site     = $this->get_samesite( $this->secure_logged_in_cookie );
 		$cookie_domain = CookieManagerSettings::get_domain();
 
 		if ( version_compare( PHP_VERSION, '7.3.0' ) >= 0 ) {
@@ -198,23 +202,72 @@ class CookieManager {
 	/**
 	 * Clear auth cookie.
 	 *
-	 * @param string $cookie_domain Cookie domain.
+	 * WordPress core's own clearing is disabled below, so without an explicit domain this has to cover
+	 * every domain a cookie could have been set on, not only the currently configured one.
+	 *
+	 * @param string $cookie_domain Cookie domain. Empty to clear on all candidate domains.
 	 */
 	public function clear_auth_cookie( $cookie_domain = '' ) {
 		$this->send_auth_cookies = false;
 
-		if ( $cookie_domain === '' ) {
-			$cookie_domain = CookieManagerSettings::get_domain();
+		$domains = '' === $cookie_domain ? CookieManagerSettings::get_candidate_domains() : array( $cookie_domain );
+
+		$this->expire_auth_cookies( $domains );
+	}
+
+	/**
+	 * Get the SameSite value to send with a cookie.
+	 * Browsers drop SameSite=None cookies that are not Secure, which bounces the user straight back to the login screen.
+	 *
+	 * @param bool $secure Whether the cookie is sent with the Secure flag.
+	 *
+	 * @return string
+	 */
+	private function get_samesite( $secure ) {
+		$same_site = CookieManagerSettings::get_samesite();
+
+		if ( 'None' === $same_site && ! $secure ) {
+			return '';
 		}
 
+		return $same_site;
+	}
+
+	/**
+	 * Get candidate cookie domains other than the given one.
+	 *
+	 * @param string $cookie_domain Domain to exclude.
+	 *
+	 * @return array
+	 */
+	private function get_other_domains( $cookie_domain ) {
+		// A leading dot makes no difference to browsers, so "api.example.com" and ".api.example.com" are the same cookie.
+		$current = ltrim( (string) $cookie_domain, '.' );
+
+		return array_filter(
+			CookieManagerSettings::get_candidate_domains(),
+			function ( $domain ) use ( $current ) {
+				return ltrim( $domain, '.' ) !== $current;
+			}
+		);
+	}
+
+	/**
+	 * Expire auth and logged in cookies on the given domains.
+	 *
+	 * @param array $domains Cookie domains. Empty string is a host-only cookie.
+	 */
+	private function expire_auth_cookies( $domains ) {
 		$time = time() - YEAR_IN_SECONDS;
 
-		setcookie( AUTH_COOKIE, ' ', $time, ADMIN_COOKIE_PATH, $cookie_domain );
-		setcookie( SECURE_AUTH_COOKIE, ' ', $time, ADMIN_COOKIE_PATH, $cookie_domain );
-		setcookie( AUTH_COOKIE, ' ', $time, PLUGINS_COOKIE_PATH, $cookie_domain );
-		setcookie( SECURE_AUTH_COOKIE, ' ', $time, PLUGINS_COOKIE_PATH, $cookie_domain );
-		setcookie( LOGGED_IN_COOKIE, ' ', $time, COOKIEPATH, $cookie_domain );
-		setcookie( LOGGED_IN_COOKIE, ' ', $time, SITECOOKIEPATH, $cookie_domain );
+		foreach ( $domains as $domain ) {
+			setcookie( AUTH_COOKIE, ' ', $time, ADMIN_COOKIE_PATH, $domain );
+			setcookie( SECURE_AUTH_COOKIE, ' ', $time, ADMIN_COOKIE_PATH, $domain );
+			setcookie( AUTH_COOKIE, ' ', $time, PLUGINS_COOKIE_PATH, $domain );
+			setcookie( SECURE_AUTH_COOKIE, ' ', $time, PLUGINS_COOKIE_PATH, $domain );
+			setcookie( LOGGED_IN_COOKIE, ' ', $time, COOKIEPATH, $domain );
+			setcookie( LOGGED_IN_COOKIE, ' ', $time, SITECOOKIEPATH, $domain );
+		}
 	}
 
 }
